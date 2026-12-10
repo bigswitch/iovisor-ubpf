@@ -22,6 +22,7 @@
 #define UBPF_JIT_X86_64_H
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -58,9 +59,11 @@ struct jit_state {
     uint8_t *buf;
     uint32_t offset;
     uint32_t size;
+    bool error;
     uint32_t *pc_locs;
     uint32_t exit_loc;
     uint32_t div_by_zero_loc;
+    uint32_t bounds_error_loc;
     uint32_t unwind_loc;
     struct jump *jumps;
     int num_jumps;
@@ -69,7 +72,17 @@ struct jit_state {
 static inline void
 emit_bytes(struct jit_state *state, void *data, uint32_t len)
 {
-    assert(state->offset <= state->size - len);
+    if (state->error) {
+        return;
+    }
+    if ((len > state->size) || (state->offset > state->size - len) ||
+            ((len != 0) && (!state->buf || !data))) {
+        state->error = true;
+        return;
+    }
+    if (len == 0) {
+        return;
+    }
     memcpy(state->buf + state->offset, data, len);
     state->offset += len;
 }

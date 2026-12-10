@@ -27,7 +27,10 @@
 #define MAX_EXT_FUNCS 64
 
 static bool validate(const struct ubpf_vm *vm, const struct ebpf_inst *insts, uint32_t num_insts, char **errmsg);
-static bool bounds_check(const struct ubpf_vm *vm, void *addr, int size, const char *type, uint16_t cur_pc, void *mem, size_t mem_len, void *stack);
+static bool bounds_check(const struct ubpf_vm *vm, uint64_t base,
+                         int16_t offset, size_t size, const char *type,
+                         uint16_t cur_pc, void *mem, size_t mem_len,
+                         void *stack);
 
 bool ubpf_toggle_bounds_check(struct ubpf_vm *vm, bool enable)
 {
@@ -167,6 +170,10 @@ ubpf_load(struct ubpf_vm *vm, const void *code, uint32_t code_len, char **errmsg
         *errmsg = ubpf_error("code_len must be a multiple of 8");
         return -1;
     }
+    if (code_len == 0) {
+        *errmsg = ubpf_error("program must not be empty");
+        return -1;
+    }
 
     if (!validate(vm, code, code_len/8, errmsg)) {
         return -1;
@@ -207,7 +214,7 @@ ubpf_exec(const struct ubpf_vm *vm, void *mem, size_t mem_len, uint64_t* bpf_ret
     reg[2] = (uint64_t)mem_len;
     reg[10] = (uintptr_t)stack + sizeof(stack);
 
-    while (1) {
+    while (pc < vm->num_insts) {
         const uint16_t cur_pc = pc;
         struct ebpf_inst inst = insts[pc++];
 
@@ -431,13 +438,13 @@ ubpf_exec(const struct ubpf_vm *vm, void *mem, size_t mem_len, uint64_t* bpf_ret
          */
 #define BOUNDS_CHECK_LOAD(size) \
     do { \
-        if (!bounds_check(vm, (char *)reg[inst.src] + inst.offset, size, "load", cur_pc, mem, mem_len, stack)) { \
+        if (!bounds_check(vm, reg[inst.src], inst.offset, size, "load", cur_pc, mem, mem_len, stack)) { \
             return -1; \
         } \
     } while (0)
 #define BOUNDS_CHECK_STORE(size) \
     do { \
-        if (!bounds_check(vm, (char *)reg[inst.dst] + inst.offset, size, "store", cur_pc, mem, mem_len, stack)) { \
+        if (!bounds_check(vm, reg[inst.dst], inst.offset, size, "store", cur_pc, mem, mem_len, stack)) { \
             return -1; \
         } \
     } while (0)
@@ -623,6 +630,9 @@ ubpf_exec(const struct ubpf_vm *vm, void *mem, size_t mem_len, uint64_t* bpf_ret
             break;
         }
     }
+
+    *bpf_return_value = 0;
+    return -1;
 }
 
 static bool
@@ -630,6 +640,10 @@ validate(const struct ubpf_vm *vm, const struct ebpf_inst *insts, uint32_t num_i
 {
     if (num_insts >= UBPF_MAX_INSTS) {
         *errmsg = ubpf_error("too many instructions (max %u)", UBPF_MAX_INSTS);
+        return false;
+    }
+    if (num_insts == 0) {
+        *errmsg = ubpf_error("program must not be empty");
         return false;
     }
 
@@ -803,20 +817,55 @@ validate(const struct ubpf_vm *vm, const struct ebpf_inst *insts, uint32_t num_i
 }
 
 static bool
-bounds_check(const struct ubpf_vm *vm, void *addr, int size, const char *type, uint16_t cur_pc, void *mem, size_t mem_len, void *stack)
+range_contains(uintptr_t start, size_t length, uintptr_t addr, size_t size)
 {
-    if (!vm->bounds_check_enabled)
+    return (size <= length) && (addr >= start) &&
+        (addr - start <= length - size);
+}
+
+static bool
+bounds_check(const struct ubpf_vm *vm, uint64_t base, int16_t offset,
+        size_t size, const char *type, uint16_t cur_pc, void *mem,
+        size_t mem_len, void *stack)
+{
+    uintptr_t base_addr = (uintptr_t)base;
+    uintptr_t addr = 0;
+    bool valid_addr = true;
+
+    if (!vm->bounds_check_enabled) {
         return true;
-    if (mem && (addr >= mem && ((char*)addr + size) <= ((char*)mem + mem_len))) {
-        /* Context access */
-        return true;
-    } else if (addr >= stack && ((char*)addr + size) <= ((char*)stack + UBPF_STACK_SIZE)) {
-        /* Stack access */
-        return true;
-    } else {
-        vm->error_printf(stderr, "uBPF error: out of bounds memory %s at PC %u, addr %p, size %d\nmem %p/%zd stack %p/%d\n", type, cur_pc, addr, size, mem, mem_len, stack, UBPF_STACK_SIZE);
-        return false;
     }
+
+    if (offset < 0) {
+        uintptr_t delta = (uintptr_t)(-(int32_t)offset);
+        if (base_addr < delta) {
+            valid_addr = false;
+        } else {
+            addr = base_addr - delta;
+        }
+    } else {
+        uintptr_t delta = (uintptr_t)offset;
+        if (base_addr > UINTPTR_MAX - delta) {
+            valid_addr = false;
+        } else {
+            addr = base_addr + delta;
+        }
+    }
+
+    if (valid_addr && mem &&
+            range_contains((uintptr_t)mem, mem_len, addr, size)) {
+        return true;
+    }
+    if (valid_addr && stack &&
+            range_contains((uintptr_t)stack, UBPF_STACK_SIZE, addr, size)) {
+        return true;
+    }
+
+    vm->error_printf(stderr,
+            "uBPF error: out of bounds memory %s at PC %u, addr %p, size %zu\n"
+            "mem %p/%zu stack %p/%d\n", type, cur_pc, (void *)addr, size,
+            mem, mem_len, stack, UBPF_STACK_SIZE);
+    return false;
 }
 
 char *
