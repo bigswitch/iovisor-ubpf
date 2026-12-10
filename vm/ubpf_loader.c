@@ -104,10 +104,22 @@ ubpf_load_elf(struct ubpf_vm *vm, const void *elf, size_t elf_size, char **errms
         goto error;
     }
 
+    if (ehdr->e_shentsize != sizeof(Elf64_Shdr)) {
+        *errmsg = ubpf_error("invalid section header size");
+        goto error;
+    }
+
     /* Parse section headers into an array */
     struct section sections[MAX_SECTIONS];
     for (i = 0; i < ehdr->e_shnum; i++) {
-        const Elf64_Shdr *shdr = bounds_check(&b, ehdr->e_shoff + i*ehdr->e_shentsize, sizeof(*shdr));
+        uint64_t shdr_offset = (uint64_t)i * ehdr->e_shentsize;
+        if (ehdr->e_shoff > UINT64_MAX - shdr_offset) {
+            *errmsg = ubpf_error("bad section header offset or size");
+            goto error;
+        }
+
+        const Elf64_Shdr *shdr = bounds_check(&b,
+                ehdr->e_shoff + shdr_offset, sizeof(*shdr));
         if (!shdr) {
             *errmsg = ubpf_error("bad section header offset or size");
             goto error;
@@ -201,8 +213,13 @@ ubpf_load_elf(struct ubpf_vm *vm, const void *elf, size_t elf_size, char **errms
             }
 
             const char *sym_name = strings + sym->st_name;
+            if (!memchr(sym_name, '\0', strtab->size - sym->st_name)) {
+                *errmsg = ubpf_error("unterminated symbol name");
+                goto error;
+            }
 
-            if (r->r_offset + 8 > text->size) {
+            if ((r->r_offset > text->size) ||
+                    (text->size - r->r_offset < 8)) {
                 *errmsg = ubpf_error("bad relocation offset");
                 goto error;
             }
@@ -213,7 +230,7 @@ ubpf_load_elf(struct ubpf_vm *vm, const void *elf, size_t elf_size, char **errms
                 goto error;
             }
 
-            *(uint32_t *)(text_copy + r->r_offset + 4) = imm;
+            memcpy(text_copy + r->r_offset + 4, &imm, sizeof(imm));
         }
     }
 

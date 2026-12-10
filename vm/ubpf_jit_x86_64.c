@@ -34,6 +34,7 @@
 /* Special values for target_pc in struct jump */
 #define TARGET_PC_EXIT -1
 #define TARGET_PC_DIV_BY_ZERO -2
+#define TARGET_PC_BOUNDS_ERROR -3
 
 static void muldivmod(struct jit_state *state, uint16_t pc, uint8_t opcode, int src, int dst, int32_t imm);
 
@@ -94,6 +95,135 @@ static int register_map[REGISTER_MAP_SIZE] = {
 };
 #endif
 
+static const int volatile_registers[] = {
+    RAX, RCX, RDX, RSI, RDI, R8, R9, R10, R11
+};
+
+struct jit_bounds_args {
+    uint64_t value[6];
+};
+
+static bool
+jit_bounds_range_contains(uintptr_t start, size_t length, uintptr_t address,
+        size_t access_size)
+{
+    return (access_size <= length) && (address >= start) &&
+        (address - start <= length - access_size);
+}
+
+static uint64_t
+jit_bounds_check(const struct jit_bounds_args *args)
+{
+    uintptr_t base = (uintptr_t)args->value[0];
+    int64_t offset = (int64_t)args->value[1];
+    uint64_t access_size = args->value[2];
+    uintptr_t mem = (uintptr_t)args->value[3];
+    uint64_t mem_len = args->value[4];
+    uintptr_t stack_end = (uintptr_t)args->value[5];
+    uintptr_t address;
+    size_t access_len = (size_t)access_size;
+    size_t mem_len_size = (size_t)mem_len;
+
+    if (((uint64_t)access_len != access_size) ||
+            ((uint64_t)mem_len_size != mem_len)) {
+        return false;
+    }
+
+    if (offset < 0) {
+        uintptr_t delta = (uintptr_t)(-(offset + 1)) + 1;
+        if (base < delta) {
+            return false;
+        }
+        address = base - delta;
+    } else {
+        uintptr_t delta = (uintptr_t)offset;
+        if (base > UINTPTR_MAX - delta) {
+            return false;
+        }
+        address = base + delta;
+    }
+
+    if (mem && jit_bounds_range_contains(mem, mem_len_size, address,
+                access_len)) {
+        return true;
+    }
+    if (stack_end >= UBPF_STACK_SIZE &&
+            jit_bounds_range_contains(stack_end - UBPF_STACK_SIZE,
+                UBPF_STACK_SIZE, address, access_len)) {
+        return true;
+    }
+
+    return false;
+}
+
+static int
+jit_scratch_register(void)
+{
+    int reg;
+
+    for (reg = RAX; reg <= R15; reg++) {
+        int i;
+        bool mapped = false;
+
+        if ((reg == RAX) || (reg == RSP) || (reg == R12)) {
+            continue;
+        }
+        for (i = 0; i < REGISTER_MAP_SIZE; i++) {
+            if (register_map[i] == reg) {
+                mapped = true;
+                break;
+            }
+        }
+        if (!mapped) {
+            return reg;
+        }
+    }
+    return R11;
+}
+
+static int map_register(int r);
+
+static void
+emit_bounds_check(struct jit_state *state, int base_reg, int16_t offset,
+        size_t access_size)
+{
+    size_t i;
+    int scratch = jit_scratch_register();
+
+    for (i = 0; i < sizeof(volatile_registers) / sizeof(volatile_registers[0]);
+            i++) {
+        emit_push(state, volatile_registers[i]);
+    }
+    // 48 bytes for the argument block plus 8 bytes to retain call alignment.
+    emit_alu64_imm32(state, 0x81, 5, RSP, 56);
+    emit_mov(state, RSP, scratch);
+
+    emit_store(state, S64, base_reg, scratch, 0);
+    emit_store(state, S64, map_register(10), scratch,
+            5 * sizeof(uint64_t));
+    emit_load_imm(state, RAX, offset);
+    emit_store(state, S64, RAX, scratch, sizeof(uint64_t));
+    emit_load_imm(state, RAX, access_size);
+    emit_store(state, S64, RAX, scratch, 2 * sizeof(uint64_t));
+    emit_load(state, S64, scratch, RAX, 5 * sizeof(uint64_t));
+    emit_load(state, S64, RAX, RAX, 0);
+    emit_store(state, S64, RAX, scratch, 3 * sizeof(uint64_t));
+    emit_load(state, S64, scratch, RAX, 5 * sizeof(uint64_t));
+    emit_load(state, S64, RAX, RAX, sizeof(uint64_t));
+    emit_store(state, S64, RAX, scratch, 4 * sizeof(uint64_t));
+
+    emit_mov(state, scratch, platform_parameter_registers[0]);
+    emit_call(state, (void *)jit_bounds_check);
+    emit_cmp_imm32(state, RAX, 0);
+    emit_jcc(state, 0x84, TARGET_PC_BOUNDS_ERROR);
+
+    emit_alu64_imm32(state, 0x81, 0, RSP, 56);
+    for (i = sizeof(volatile_registers) / sizeof(volatile_registers[0]);
+            i > 0; i--) {
+        emit_pop(state, volatile_registers[i - 1]);
+    }
+}
+
 /* Return the x86 register for the given eBPF register */
 static int
 map_register(int r)
@@ -135,6 +265,13 @@ translate(struct ubpf_vm *vm, struct jit_state *state, char **errmsg)
     {
         emit_push(state, platform_nonvolatile_registers[i]);
     }
+
+    // Preserve the original packet pointer and length for JIT bounds checks.
+    emit_alu64_imm32(state, 0x81, 5, RSP, 2 * sizeof(uint64_t));
+    emit_mov(state, RSP, R11);
+    emit_store(state, S64, platform_parameter_registers[0], R11, 0);
+    emit_store(state, S64, platform_parameter_registers[1], R11,
+            sizeof(uint64_t));
 
     /* Move first platform parameter register into register 1 */
     if (map_register(1) != platform_parameter_registers[0]) {
@@ -420,41 +557,77 @@ translate(struct ubpf_vm *vm, struct jit_state *state, char **errmsg)
             break;
 
         case EBPF_OP_LDXW:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, src, inst.offset, sizeof(uint32_t));
+            }
             emit_load(state, S32, src, dst, inst.offset);
             break;
         case EBPF_OP_LDXH:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, src, inst.offset, sizeof(uint16_t));
+            }
             emit_load(state, S16, src, dst, inst.offset);
             break;
         case EBPF_OP_LDXB:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, src, inst.offset, sizeof(uint8_t));
+            }
             emit_load(state, S8, src, dst, inst.offset);
             break;
         case EBPF_OP_LDXDW:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, src, inst.offset, sizeof(uint64_t));
+            }
             emit_load(state, S64, src, dst, inst.offset);
             break;
 
         case EBPF_OP_STW:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, dst, inst.offset, sizeof(uint32_t));
+            }
             emit_store_imm32(state, S32, dst, inst.offset, inst.imm);
             break;
         case EBPF_OP_STH:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, dst, inst.offset, sizeof(uint16_t));
+            }
             emit_store_imm32(state, S16, dst, inst.offset, inst.imm);
             break;
         case EBPF_OP_STB:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, dst, inst.offset, sizeof(uint8_t));
+            }
             emit_store_imm32(state, S8, dst, inst.offset, inst.imm);
             break;
         case EBPF_OP_STDW:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, dst, inst.offset, sizeof(uint64_t));
+            }
             emit_store_imm32(state, S64, dst, inst.offset, inst.imm);
             break;
 
         case EBPF_OP_STXW:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, dst, inst.offset, sizeof(uint32_t));
+            }
             emit_store(state, S32, src, dst, inst.offset);
             break;
         case EBPF_OP_STXH:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, dst, inst.offset, sizeof(uint16_t));
+            }
             emit_store(state, S16, src, dst, inst.offset);
             break;
         case EBPF_OP_STXB:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, dst, inst.offset, sizeof(uint8_t));
+            }
             emit_store(state, S8, src, dst, inst.offset);
             break;
         case EBPF_OP_STXDW:
+            if (vm->bounds_check_enabled) {
+                emit_bounds_check(state, dst, inst.offset, sizeof(uint64_t));
+            }
             emit_store(state, S64, src, dst, inst.offset);
             break;
 
@@ -481,6 +654,7 @@ translate(struct ubpf_vm *vm, struct jit_state *state, char **errmsg)
 
     /* Deallocate stack space */
     emit_alu64_imm32(state, 0x81, 0, RSP, UBPF_STACK_SIZE);
+    emit_alu64_imm32(state, 0x81, 0, RSP, 2 * sizeof(uint64_t));
 
     /* Restore platform non-volatile registers */
     for (i = 0; i < _countof(platform_nonvolatile_registers); i++)
@@ -501,6 +675,18 @@ translate(struct ubpf_vm *vm, struct jit_state *state, char **errmsg)
 
     emit_load_imm(state, map_register(0), -1);
     emit_jmp(state, TARGET_PC_EXIT);
+
+    state->bounds_error_loc = state->offset;
+    emit_alu64_imm32(state, 0x81, 0, RSP,
+            56 + (sizeof(volatile_registers) /
+                    sizeof(volatile_registers[0])) * sizeof(uint64_t));
+    emit_load_imm(state, map_register(0), 0);
+    emit_jmp(state, TARGET_PC_EXIT);
+
+    if (state->error) {
+        *errmsg = ubpf_error("JIT output buffer is too small");
+        return -1;
+    }
 
     return 0;
 }
@@ -579,6 +765,8 @@ resolve_jumps(struct jit_state *state)
             target_loc = state->exit_loc;
         } else if (jump.target_pc == TARGET_PC_DIV_BY_ZERO) {
             target_loc = state->div_by_zero_loc;
+        } else if (jump.target_pc == TARGET_PC_BOUNDS_ERROR) {
+            target_loc = state->bounds_error_loc;
         } else {
             target_loc = state->pc_locs[jump.target_pc];
         }
@@ -597,15 +785,34 @@ ubpf_translate(struct ubpf_vm *vm, uint8_t * buffer, size_t * size, char **errms
     struct jit_state state;
     int result = -1;
 
+    if (!vm || !size || !errmsg) {
+        return -1;
+    }
+    *errmsg = NULL;
+    if (!buffer && (*size != 0)) {
+        *errmsg = ubpf_error("JIT output buffer is null");
+        return -1;
+    }
+
     state.offset = 0;
-    state.size = *size;
+    state.size = (*size > UINT32_MAX) ? UINT32_MAX : (uint32_t)*size;
+    state.error = false;
     state.buf = buffer;
 
     state.pc_locs =
         vm->zmalloc_fn(vm->zmalloc_cookie,
                        (UBPF_MAX_INSTS+1)*sizeof(state.pc_locs[0]));
+    if (!state.pc_locs) {
+        *errmsg = ubpf_error("out of memory allocating JIT instruction map");
+        return -1;
+    }
     state.jumps = vm->zmalloc_fn(vm->zmalloc_cookie,
                                  (UBPF_MAX_INSTS*sizeof(state.jumps[0])));
+    if (!state.jumps) {
+        vm->free_fn(state.pc_locs);
+        *errmsg = ubpf_error("out of memory allocating JIT jump map");
+        return -1;
+    }
     state.num_jumps = 0;
 
     if (translate(vm, &state, errmsg) < 0) {
@@ -630,6 +837,10 @@ ubpf_compile(struct ubpf_vm *vm, char **errmsg)
     uint8_t *buffer = NULL;
     size_t jitted_size;
 
+    if (!vm || !errmsg) {
+        return NULL;
+    }
+
     if (vm->jitted) {
         return vm->jitted;
     }
@@ -640,9 +851,13 @@ ubpf_compile(struct ubpf_vm *vm, char **errmsg)
         *errmsg = ubpf_error("code has not been loaded into this VM");
         return NULL;
     }
-
-    jitted_size = 65536;
+    /* Bounds checks add substantial code per memory instruction. */
+    jitted_size = (size_t)vm->num_insts * 512 + 4096;
     buffer = vm->zmalloc_fn(vm->zmalloc_cookie, jitted_size);
+    if (!buffer) {
+        *errmsg = ubpf_error("out of memory allocating JIT output buffer");
+        return NULL;
+    }
 
     if (ubpf_translate(vm, buffer, &jitted_size, errmsg) < 0) {
         goto out;
@@ -650,6 +865,7 @@ ubpf_compile(struct ubpf_vm *vm, char **errmsg)
 
     jitted = mmap(0, jitted_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (jitted == MAP_FAILED) {
+        jitted = NULL;
         *errmsg = ubpf_error("internal uBPF error: mmap failed: %s\n", strerror(errno));
         goto out;
     }
